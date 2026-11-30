@@ -6,7 +6,7 @@ save_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "
 os.makedirs(save_path, exist_ok=True)
 
 # 2. Define the model
-model_id = "unsloth/Qwen2.5-3B-Instruct-bnb-4bit"
+model_id = "unsloth/Qwen2.5-7B-Instruct-bnb-4bit"
 
 print(f"Downloading base model to: {save_path}")
 print("This will take a few minutes...")

@@ -1,7 +1,6 @@
 # rag_engine.py
 import torch
 import os
-import json
 import hashlib
 from pathlib import Path
 from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -10,18 +9,14 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_community.document_loaders import PyPDFLoader
 from langchain_community.embeddings import HuggingFaceEmbeddings
 from langchain_community.vectorstores import FAISS
-from langchain_core.documents import Document
 
 class LegalRAGPipeline:
     def __init__(self):
-        # IMPORTANT: Replace this with the model you actually used for training
-        # (e.g., "Qwen/Qwen2.5-7B-Instruct")
-        self.base_model_name = "unsloth/Qwen2.5-3B-Instruct-bnb-4bit" 
+        self.base_model_name = os.getenv("BASE_MODEL_NAME", "unsloth/Qwen2.5-7B-Instruct-bnb-4bit")
         
         self.max_seq_length = 2048
-        # Ensure this uses the script's directory as the base
         base_dir = os.path.dirname(os.path.abspath(__file__))
-        configured_model_dir = os.getenv("LORA_MODEL_PATH", os.path.join(base_dir, 'models', 'lora'))
+        configured_model_dir = os.getenv("LORA_MODEL_PATH", os.path.join(base_dir, "models", "lora"))
         if not os.path.isabs(configured_model_dir):
             configured_model_dir = os.path.join(os.path.dirname(base_dir), configured_model_dir)
         self.local_dir = os.path.abspath(configured_model_dir)
@@ -41,7 +36,7 @@ class LegalRAGPipeline:
                 "Train or download the adapter and set LORA_MODEL_PATH in .env."
             )
         from unsloth import FastLanguageModel
-        print(f"Loading model with Unsloth optimization from: {self.local_dir}")
+        print(f"Loading LoRA model with Unsloth optimization from: {self.local_dir}")
         
         self.model, self.tokenizer = FastLanguageModel.from_pretrained(
             model_name=self.local_dir,
@@ -61,59 +56,32 @@ class LegalRAGPipeline:
         data_dirs = [local_data_dir if local_data_dir.is_dir() else base_dir.parent / "data"]
         data_dirs = [path.resolve() for path in data_dirs if path.is_dir()]
 
-        pdf_paths = sorted({
+        source_paths = sorted({
             path.resolve()
             for data_dir in data_dirs
             for path in data_dir.rglob("*")
             if path.is_file() and path.suffix.lower() == ".pdf"
         })
-        jsonl_paths = [
-            data_dir / "final_frensh_arabic_training_dataset.jsonl"
-            for data_dir in data_dirs
-            if (data_dir / "final_frensh_arabic_training_dataset.jsonl").is_file()
-        ]
-        source_paths = sorted(set(pdf_paths + [path.resolve() for path in jsonl_paths]))
         if not source_paths:
-            print("Warning: no PDFs or JSONL dataset found under the project data directories.")
+            print("Warning: no PDFs found under the project data directories.")
             return
 
         documents = []
         for path in source_paths:
-            if path.suffix.lower() == ".pdf":
-                try:
-                    pages = PyPDFLoader(str(path)).load()
-                    for page in pages:
-                        page_number = int(page.metadata.get("page", 0)) + 1
-                        page.page_content = (
-                            f"[Source: {path.name}, page {page_number}]\n{page.page_content}"
-                        )
-                    documents.extend(page for page in pages if page.page_content.strip())
-                    print(f"Loaded {len(pages)} pages from {path.name}.")
-                except Exception as exc:
-                    print(f"Warning: could not extract PDF {path}: {exc}")
-            else:
-                print(f"Loading JSONL data from: {path}")
-                with path.open("r", encoding="utf-8") as file:
-                    for line_number, line in enumerate(file, start=1):
-                        if not line.strip():
-                            continue
-                        try:
-                            record = json.loads(line)
-                        except json.JSONDecodeError as exc:
-                            print(f"Warning: skipping invalid JSON at {path}:{line_number}: {exc}")
-                            continue
-                        question = record.get("input", "")
-                        answer = record.get("output", "")
-                        if question or answer:
-                            documents.append(Document(
-                                page_content=(
-                                    f"[Source: {path.name}]\nQuestion: {question}\nAnswer: {answer}"
-                                ),
-                                metadata={"source": str(path), "source_type": "jsonl"},
-                            ))
+            try:
+                pages = PyPDFLoader(str(path)).load()
+                for page in pages:
+                    page_number = int(page.metadata.get("page", 0)) + 1
+                    page.page_content = (
+                        f"[Source: {path.name}, page {page_number}]\n{page.page_content}"
+                    )
+                documents.extend(page for page in pages if page.page_content.strip())
+                print(f"Loaded {len(pages)} pages from {path.name}.")
+            except Exception as exc:
+                print(f"Warning: could not extract PDF {path}: {exc}")
 
         if not documents:
-            print("Warning: no readable text was extracted from the PDFs or JSONL dataset.")
+            print("Warning: no readable text was extracted from the PDFs.")
             return
 
         splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=180)
@@ -143,13 +111,13 @@ class LegalRAGPipeline:
             and (index_dir / "index.pkl").is_file()
         )
         if index_is_current:
-            print("Loading cached FAISS index for current PDF/JSONL files.")
+            print("Loading cached FAISS index for current PDF files.")
             self.vector_store = FAISS.load_local(
                 str(index_dir), embeddings, allow_dangerous_deserialization=True
             )
             return
 
-        print("Building FAISS index from PDFs and JSONL; first startup can take a while.")
+        print("Building FAISS index from PDFs; first startup can take a while.")
         self.vector_store = FAISS.from_documents(docs, embeddings)
         index_dir.mkdir(parents=True, exist_ok=True)
         self.vector_store.save_local(str(index_dir))
