@@ -57,10 +57,14 @@ function App() {
         body: JSON.stringify({ message: text }),
       });
       const data = await response.json();
-      setMessages(prev => [...prev, { role: 'ai', content: data.reply }]);
+      if (!response.ok) {
+        throw new Error(data.detail || `Server error (${response.status})`);
+      }
+      setMessages(prev => [...prev, { role: 'ai', content: data.reply || "No reply returned." }]);
     } catch (error) {
       console.error("Error connecting to backend:", error);
-      setMessages(prev => [...prev, { role: 'ai', content: "Error: Could not connect to the legal AI backend." }]);
+      const message = error instanceof Error ? error.message : "Could not connect to the legal AI backend.";
+      setMessages(prev => [...prev, { role: 'ai', content: `Error: ${message}` }]);
     } finally {
       setIsLoading(false);
     }

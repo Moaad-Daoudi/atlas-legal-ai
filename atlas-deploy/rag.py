@@ -1,26 +1,19 @@
-import torch
 import os
-import json
 import hashlib
 from pathlib import Path
-from transformers import AutoModelForCausalLM, AutoTokenizer
-from peft import PeftModel
+from huggingface_hub import HfApi, hf_hub_download
+from llama_cpp import Llama
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_community.document_loaders import PyPDFLoader
 from langchain_community.embeddings import HuggingFaceEmbeddings
 from langchain_community.vectorstores import FAISS
-from langchain_core.documents import Document
 
 class LegalRAGPipeline:
     def __init__(self):
-        # We load the standard unquantized base model for CPU deployment
-        self.base_model_name = "Qwen/Qwen2.5-3B-Instruct" 
-        
-        self.max_seq_length = 2048
-        base_dir = os.path.dirname(os.path.abspath(__file__))
-        self.local_dir = os.path.join(base_dir, 'models', 'lora')
+        self.gguf_repo_id = os.getenv("GGUF_REPO_ID", "moaaddaoudi/qwen2.5-7b-moroccan-law-gguf")
+        self.gguf_filename = os.getenv("GGUF_FILENAME", "")
+        self.max_seq_length = 4096
         self.model = None
-        self.tokenizer = None
         self.vector_store = None
         
         # 1. Setup Model
@@ -28,21 +21,32 @@ class LegalRAGPipeline:
         # 2. Setup RAG
         self._setup_rag()
 
+    def _resolve_gguf_filename(self, token: str | None) -> str:
+        if self.gguf_filename:
+            return self.gguf_filename
+        files = HfApi().list_repo_files(repo_id=self.gguf_repo_id, token=token)
+        gguf_files = sorted(f for f in files if f.lower().endswith(".gguf"))
+        if not gguf_files:
+            raise RuntimeError(f"No .gguf file found in Hugging Face repo '{self.gguf_repo_id}'.")
+        return gguf_files[0]
+
     def _load_model(self):
-        print(f"Loading base model {self.base_model_name} on CPU...")
-        self.tokenizer = AutoTokenizer.from_pretrained(self.base_model_name)
-        
-        # Load base model in float32 for CPU compatibility
-        base_model = AutoModelForCausalLM.from_pretrained(
-            self.base_model_name,
-            torch_dtype=torch.float32,
-            device_map="cpu"
+        token = os.getenv("HF_TOKEN") or None
+        filename = self._resolve_gguf_filename(token)
+        print(f"Downloading/loading GGUF model {self.gguf_repo_id}/{filename} on CPU...")
+        model_path = hf_hub_download(
+            repo_id=self.gguf_repo_id,
+            filename=filename,
+            token=token,
         )
-        
-        print(f"Applying LoRA adapter from: {self.local_dir}")
-        # Apply LoRA fine-tuning weights onto the base model
-        self.model = PeftModel.from_pretrained(base_model, self.local_dir)
-        print("Model loaded successfully on CPU.")
+        n_threads = int(os.getenv("LLM_THREADS", str(os.cpu_count() or 2)))
+        self.model = Llama(
+            model_path=model_path,
+            n_ctx=self.max_seq_length,
+            n_threads=n_threads,
+            verbose=False,
+        )
+        print("GGUF model loaded successfully on CPU.")
 
     def _setup_rag(self):
         base_dir = Path(__file__).resolve().parent
@@ -50,59 +54,32 @@ class LegalRAGPipeline:
         data_dirs = [local_data_dir if local_data_dir.is_dir() else base_dir.parent / "data"]
         data_dirs = [path.resolve() for path in data_dirs if path.is_dir()]
 
-        pdf_paths = sorted({
+        source_paths = sorted({
             path.resolve()
             for data_dir in data_dirs
             for path in data_dir.rglob("*")
             if path.is_file() and path.suffix.lower() == ".pdf"
         })
-        jsonl_paths = [
-            data_dir / "final_frensh_arabic_training_dataset.jsonl"
-            for data_dir in data_dirs
-            if (data_dir / "final_frensh_arabic_training_dataset.jsonl").is_file()
-        ]
-        source_paths = sorted(set(pdf_paths + [path.resolve() for path in jsonl_paths]))
         if not source_paths:
-            print("Warning: no PDFs or JSONL dataset found under the project data directories.")
+            print("Warning: no PDFs found under the project data directories.")
             return
 
         documents = []
         for path in source_paths:
-            if path.suffix.lower() == ".pdf":
-                try:
-                    pages = PyPDFLoader(str(path)).load()
-                    for page in pages:
-                        page_number = int(page.metadata.get("page", 0)) + 1
-                        page.page_content = (
-                            f"[Source: {path.name}, page {page_number}]\n{page.page_content}"
-                        )
-                    documents.extend(page for page in pages if page.page_content.strip())
-                    print(f"Loaded {len(pages)} pages from {path.name}.")
-                except Exception as exc:
-                    print(f"Warning: could not extract PDF {path}: {exc}")
-            else:
-                print(f"Loading JSONL data from: {path}")
-                with path.open("r", encoding="utf-8") as file:
-                    for line_number, line in enumerate(file, start=1):
-                        if not line.strip():
-                            continue
-                        try:
-                            record = json.loads(line)
-                        except json.JSONDecodeError as exc:
-                            print(f"Warning: skipping invalid JSON at {path}:{line_number}: {exc}")
-                            continue
-                        question = record.get("input", "")
-                        answer = record.get("output", "")
-                        if question or answer:
-                            documents.append(Document(
-                                page_content=(
-                                    f"[Source: {path.name}]\nQuestion: {question}\nAnswer: {answer}"
-                                ),
-                                metadata={"source": str(path), "source_type": "jsonl"},
-                            ))
+            try:
+                pages = PyPDFLoader(str(path)).load()
+                for page in pages:
+                    page_number = int(page.metadata.get("page", 0)) + 1
+                    page.page_content = (
+                        f"[Source: {path.name}, page {page_number}]\n{page.page_content}"
+                    )
+                documents.extend(page for page in pages if page.page_content.strip())
+                print(f"Loaded {len(pages)} pages from {path.name}.")
+            except Exception as exc:
+                print(f"Warning: could not extract PDF {path}: {exc}")
 
         if not documents:
-            print("Warning: no readable text was extracted from the PDFs or JSONL dataset.")
+            print("Warning: no readable text was extracted from the PDFs.")
             return
 
         splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=180)
@@ -132,13 +109,13 @@ class LegalRAGPipeline:
             and (index_dir / "index.pkl").is_file()
         )
         if index_is_current:
-            print("Loading cached FAISS index for current PDF/JSONL files.")
+            print("Loading cached FAISS index for current PDF files.")
             self.vector_store = FAISS.load_local(
                 str(index_dir), embeddings, allow_dangerous_deserialization=True
             )
             return
 
-        print("Building FAISS index from PDFs and JSONL; first startup can take a while.")
+        print("Building FAISS index from PDFs; first startup can take a while.")
         self.vector_store = FAISS.from_documents(docs, embeddings)
         index_dir.mkdir(parents=True, exist_ok=True)
         self.vector_store.save_local(str(index_dir))
@@ -148,13 +125,13 @@ class LegalRAGPipeline:
         if self.vector_store is None:
             return "RAG not initialized."
 
-        retriever = self.vector_store.as_retriever(search_kwargs={"k": 6})
+        retriever = self.vector_store.as_retriever(search_kwargs={"k": 4})
         docs = retriever.invoke(f"query: {question}")
 
         if not docs:
             return "Information not found in legal context."
 
-        docs = docs[:6]
+        docs = docs[:4]
 
         context = "\n\nLEGAL CONTEXT:\n"
         context += "\n---\n".join(
@@ -192,24 +169,10 @@ class LegalRAGPipeline:
             {"role": "user", "content": question}
         ]
         
-        prompt = self.tokenizer.apply_chat_template(
-            messages,
-            tokenize=False,
-            add_generation_prompt=True
+        response = self.model.create_chat_completion(
+            messages=messages,
+            max_tokens=max_new_tokens,
+            temperature=0.0,
+            repeat_penalty=1.15,
         )
-
-        # Removed .to("cuda") so it processes using the CPU
-        inputs = self.tokenizer([prompt], return_tensors="pt").to("cpu")
-        
-        with torch.no_grad():
-            outputs = self.model.generate(
-                **inputs, 
-                max_new_tokens=max_new_tokens,
-                do_sample=False,
-                repetition_penalty=1.15,
-                pad_token_id=self.tokenizer.eos_token_id,
-                eos_token_id=self.tokenizer.eos_token_id,
-            )
-            
-        generated_tokens = outputs[0][inputs['input_ids'].shape[-1]:]
-        return self.tokenizer.decode(generated_tokens, skip_special_tokens=True).strip()
+        return response["choices"][0]["message"]["content"].strip()
